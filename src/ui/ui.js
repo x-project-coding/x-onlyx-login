@@ -147,6 +147,10 @@
     current = state;
     clearInterval(clockTimer);
     clockTimer = null;
+    if (state.phase === 'opening' && helpOpen) {
+      helpOpen = false;
+      window.onlyx.setHelpOpen?.(false);
+    }
     if (helpOpen) return renderHelp();
     const who = state.username ? `@${state.username}` : 'your account';
 

@@ -133,3 +133,14 @@ test('formatSupportDiagnostics redacts URL query values and token-shaped runs an
   assert.ok(!text.includes('frag_secret_123456'), 'URL fragment must never appear in diagnostics');
   assert.match(text, /https:\/\/onlyfans\.com\/auth \?claim #<18 chars>/);
 });
+
+test('formatSupportDiagnostics redacts token-shaped path segments in URLs', () => {
+  const pathToken = 'oauth_cb_9876543210abcdef9876543210abcdef';
+  const text = formatSupportDiagnostics({
+    kind: 'load_failed',
+    url: `https://onlyfans.com/callback/${pathToken}/done`,
+    at: '2026-12-21T16:00:00.000Z',
+  });
+  assert.ok(!text.includes(pathToken), 'token-shaped path segment must be redacted');
+  assert.match(text, /https:\/\/onlyfans\.com\/callback\/<redacted:\d+>\/done/);
+});

@@ -69,7 +69,7 @@ export const redactUrl = (url) => {
   const names = [...parsed.searchParams.keys()];
   const query = names.length ? ` ?${names.join(',')}` : '';
   const frag = parsed.hash ? ` #<${parsed.hash.length - 1} chars>` : '';
-  const out = `${parsed.origin}${parsed.pathname}${query}${frag}`;
+  const out = `${parsed.origin}${redactText(parsed.pathname, { max: MAX_URL })}${query}${frag}`;
   return out.length > MAX_URL ? `${out.slice(0, MAX_URL)}…` : out;
 };
 
