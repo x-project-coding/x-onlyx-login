@@ -10,6 +10,12 @@ contextBridge.exposeInMainWorld('onlyx', {
   },
   close: () => ipcRenderer.send('action', 'close'),
   help: () => ipcRenderer.send('action', 'help'),
+  /** Retry loading OnlyFans in the current sign-in run without needing a new link. */
+  retryWebView: () => ipcRenderer.send('action', 'retry-webview'),
+  /** Copy safe, redacted support diagnostics to the clipboard (never tokens or secrets). */
+  copyDiagnostics: () => ipcRenderer.invoke('copy-diagnostics'),
+  /** Notify main when the Help overlay opens or closes so it can expand/shrink the header view. */
+  setHelpOpen: (open) => ipcRenderer.send('action', open ? 'help-open' : 'help-close'),
   /** The update-ready screen's Restart button. Main refuses it while a run is in progress. */
   installUpdate: () => ipcRenderer.send('action', 'install-update'),
   /** The app menu's Help item, which the page cannot see. */

@@ -14,8 +14,8 @@
     return el;
   };
 
-  const renderFull = ({ icon, title, text, detail, actions, fine }) => {
-    body.dataset.mode = 'full';
+  const renderFull = ({ icon, title, text, detail, actions, fine, mode = 'full' }) => {
+    body.dataset.mode = mode;
     const iconEl = $('full-icon');
     // 'mark' is the Onlyx ring itself — used on the idle screen, where the product is what to show.
     // Only the className changes per state; the slot's size and centring live on #full-icon in the
@@ -64,10 +64,12 @@
   let helpOpen = false;
   const openHelp = () => {
     helpOpen = true;
+    window.onlyx.setHelpOpen?.(true);
     render(current);
   };
   const closeHelp = () => {
     helpOpen = false;
+    window.onlyx.setHelpOpen?.(false);
     render(current);
   };
 
@@ -108,6 +110,39 @@
     el.classList.toggle('late', left < 5 * 60);
   };
 
+  const copyDetailsButton = () => {
+    const el = button('Copy details', async () => {
+      const ok = await window.onlyx.copyDiagnostics?.();
+      if (ok) {
+        el.textContent = 'Copied';
+        setTimeout(() => {
+          el.textContent = 'Copy details';
+        }, 2000);
+      }
+    });
+    return el;
+  };
+
+  const renderBar = (state, who) => {
+    $('bar-who').innerHTML = '';
+    const whoEl = $('bar-who');
+    whoEl.append('Sign in to OnlyFans as ');
+    const b = document.createElement('b');
+    b.textContent = who;
+    whoEl.append(b);
+    const notice = $('bar-notice');
+    if (state.notice) {
+      notice.textContent = `${state.notice.title}. ${state.notice.detail}`;
+      notice.title = notice.textContent;
+      notice.classList.add('on');
+    } else {
+      notice.textContent = '';
+      notice.classList.remove('on');
+    }
+    tickClock();
+    clockTimer = setInterval(tickClock, 1000);
+  };
+
   const render = (state) => {
     current = state;
     clearInterval(clockTimer);
@@ -117,24 +152,33 @@
 
     switch (state.phase) {
       case 'signin': {
-        body.dataset.mode = 'bar';
-        $('bar-who').innerHTML = '';
-        const whoEl = $('bar-who');
-        whoEl.append('Sign in to OnlyFans as ');
-        const b = document.createElement('b');
-        b.textContent = who;
-        whoEl.append(b);
-        const notice = $('bar-notice');
-        if (state.notice) {
-          notice.textContent = `${state.notice.title}. ${state.notice.detail}`;
-          notice.title = notice.textContent;
-          notice.classList.add('on');
-        } else {
-          notice.textContent = '';
-          notice.classList.remove('on');
+        renderBar(state, who);
+        if (state.viewState === 'loading') {
+          return renderFull({
+            mode: 'signin-overlay',
+            icon: { kind: 'spin' },
+            title: 'Loading OnlyFans…',
+            text: `Preparing the sign-in page for ${who}.`,
+            detail: 'This usually takes a few seconds.',
+            actions: [button('Retry', () => window.onlyx.retryWebView?.())],
+          });
         }
-        tickClock();
-        clockTimer = setInterval(tickClock, 1000);
+        if (state.viewState === 'error') {
+          return renderFull({
+            mode: 'signin-overlay',
+            icon: { kind: 'bad', glyph: '!' },
+            title: state.viewError?.title ?? 'Could not load OnlyFans',
+            text: state.viewError?.detail ?? 'Check your internet connection and click Retry.',
+            actions: [
+              button('Retry', () => window.onlyx.retryWebView?.(), true),
+              copyDetailsButton(),
+              button('Help', openHelp),
+              button('Close', () => window.onlyx.close()),
+            ],
+            fine: state.viewError?.code ? [document.createTextNode(`Error code: ${state.viewError.code}`)] : [],
+          });
+        }
+        body.dataset.mode = 'bar';
         return;
       }
       case 'opening':
