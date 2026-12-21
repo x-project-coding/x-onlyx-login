@@ -244,9 +244,11 @@ test('with the switch off, the app writes no diagnostic at all', async () => {
   const logs = [];
   child.stdout.on('data', (d) => logs.push(d.toString()));
   child.stderr.on('data', (d) => logs.push(d.toString()));
-  after(() => {
+  let exitPromise = new Promise((resolve) => child.once('exit', resolve));
+  after(async () => {
     try { child.kill('SIGKILL'); } catch {}
-    fs.rmSync(home, { recursive: true, force: true });
+    await Promise.race([exitPromise, sleep(2_000)]);
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   await waitFor(() => logs.join('').includes('[onlyx-login]'), { timeoutMs: 40_000 });

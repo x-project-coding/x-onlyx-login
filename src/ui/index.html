@@ -61,7 +61,8 @@
 
   /* Bar mode: the 56px strip above the sign-in browser. */
   #bar { display: none; height: 56px; padding: 0 16px; align-items: center; gap: 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
-  body[data-mode="bar"] #bar { display: flex; }
+  body[data-mode="bar"] #bar,
+  body[data-mode="signin-overlay"] #bar { display: flex; }
   #bar .who { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #bar .who b { color: var(--text); font-weight: 600; }
   #bar .notice { display: none; flex: 1; min-width: 0; padding: 6px 10px; border-radius: 8px; background: rgba(251,191,36,.12); color: #fbbf24; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -70,9 +71,11 @@
   #bar .clock { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   #bar .clock.late { color: #fbbf24; }
 
-  /* Full mode: the app on its own. */
+  /* Full mode: the app on its own. Sign-in overlay mode: bar at top + loading/error card below. */
   #full { display: none; height: 100%; padding: 32px; overflow-y: auto; }
   body[data-mode="full"] #full { display: flex; }
+  body[data-mode="signin-overlay"] #full { display: flex; height: calc(100% - 56px); }
+  body[data-mode="signin-overlay"] .card .brand { display: none; }
   /* Centred by the card's own auto margins, not align/justify on #full: flex-centring a card
      taller than the window (the Help list on a small screen) pushes the overflow past BOTH edges,
      where body's overflow:hidden made it unreachable — Back button included. Auto margins centre

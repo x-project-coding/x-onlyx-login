@@ -30,7 +30,7 @@
  * writes a cookie, a token, a query-string value or anything the creator types.
  */
 
-import { app, BrowserWindow, WebContentsView, session, ipcMain, Menu, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, WebContentsView, session, ipcMain, Menu, shell, clipboard, systemPreferences } from 'electron';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -52,9 +52,19 @@ import { messageForFailedConnect, messageForImport, messageForOpen, messageForTu
 import { buildSessionPayload, hasLoginCookies } from './session-capture.js';
 import { startForwarder } from './tunnel.js';
 import { isCertSigned, mayPaintUpdate, updateCheckVerdict, updateInstallVerdict } from './update-policy.js';
+import {
+  computeLayout,
+  DEFAULT_HEADER_HEIGHT,
+  DEFAULT_LOAD_TIMEOUT_MS,
+  DEFAULT_UNRESPONSIVE_MS,
+  formatSupportDiagnostics,
+  messageForWebViewError,
+  shouldTreatLoadFailure,
+} from './webview-state.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const HEADER_HEIGHT = 56;
+const HEADER_HEIGHT = DEFAULT_HEADER_HEIGHT;
+const ONLYFANS_URL = 'https://onlyfans.com/';
 /** How long after OnlyFans names the creator before the jar is read: the sign-in's last cookies land. */
 const SETTLE_MS = 2_000;
 const STATUS_POLL_MS = 3_000;
@@ -71,6 +81,7 @@ const testHooks = packaged
   : {
       stateFile: process.env.ONLYX_TEST_STATE_FILE || null,
       certSha256: process.env.ONLYX_TEST_CERT_SHA256 || null,
+      loadTimeoutMs: Number(process.env.ONLYX_TEST_LOAD_TIMEOUT_MS) || null,
     };
 
 const api = new OnlyxApi(resolveApiBase({ packaged }), {
@@ -83,6 +94,7 @@ let header = null;
 let run = null;
 let runSeq = 0;
 let pendingClaim = null;
+let helpOpen = false;
 let state = { phase: 'idle' };
 
 /**
@@ -108,7 +120,12 @@ const POPUP_LIMIT = 2;
 
 const setState = (next) => {
   state = { ...next, at: new Date().toISOString() };
-  record('state', { phase: next.phase, title: next.title ?? null, seatState: next.seatState ?? null });
+  record('state', {
+    phase: next.phase,
+    viewState: next.viewState ?? null,
+    title: next.title ?? next.viewError?.title ?? null,
+    seatState: next.seatState ?? null,
+  });
   header?.webContents.send('state', state);
   if (testHooks?.stateFile) {
     try {
@@ -120,15 +137,28 @@ const setState = (next) => {
   layout();
 };
 
+const bringToTop = (child) => {
+  if (!win || !child) return;
+  const children = win.contentView.children;
+  if (Array.isArray(children) && children.at(-1) === child) return;
+  win.contentView.addChildView(child);
+};
+
 const layout = () => {
   if (!win || !header) return;
-  const { width, height } = win.getContentBounds();
-  if (run?.view && state.phase === 'signin') {
-    header.setBounds({ x: 0, y: 0, width, height: HEADER_HEIGHT });
-    run.view.setBounds({ x: 0, y: HEADER_HEIGHT, width, height: Math.max(0, height - HEADER_HEIGHT) });
-  } else {
-    header.setBounds({ x: 0, y: 0, width, height });
-    run?.view?.setBounds({ x: 0, y: height, width, height: 0 });
+  const plan = computeLayout({
+    contentBounds: win.getContentBounds(),
+    phase: state.phase,
+    viewState: state.viewState ?? 'ready',
+    hasView: Boolean(run?.view),
+    helpOpen,
+    headerHeight: HEADER_HEIGHT,
+  });
+  header.setBounds(plan.header);
+  if (run?.view && plan.view) {
+    run.view.setBounds(plan.view);
+    if (typeof run.view.setVisible === 'function') run.view.setVisible(plan.viewVisible);
+    bringToTop(plan.headerOnTop ? header : run.view);
   }
 };
 
@@ -161,11 +191,15 @@ const fail = (r, message, err = null) => {
   setState({ phase: 'error', title: message.title, detail: message.detail, username: r.account?.username ?? null });
 };
 
-const closeBrowser = async (r) => {
-  if (r.pollTimer) clearInterval(r.pollTimer);
-  if (r.settleTimer) clearTimeout(r.settleTimer);
-  r.pollTimer = null;
-  r.settleTimer = null;
+const clearViewTimers = (r) => {
+  if (r.loadTimer) clearTimeout(r.loadTimer);
+  if (r.unresponsiveTimer) clearTimeout(r.unresponsiveTimer);
+  r.loadTimer = null;
+  r.unresponsiveTimer = null;
+};
+
+const closeView = (r) => {
+  clearViewTimers(r);
   if (r.identity) {
     r.identity.detach();
     r.identity = null;
@@ -178,16 +212,6 @@ const closeBrowser = async (r) => {
     }
   }
   r.detach = [];
-  // Popups go before the view that opened them: Electron closes a child with its opener anyway,
-  // but a window left on screen after the run ended is a window the creator has to close herself.
-  for (const popup of r.popups ?? []) {
-    try {
-      if (!popup.isDestroyed()) popup.destroy();
-    } catch {
-      /* already gone */
-    }
-  }
-  r.popups = [];
   if (r.view) {
     const view = r.view;
     r.view = null;
@@ -202,6 +226,24 @@ const closeBrowser = async (r) => {
       /* already closed */
     }
   }
+};
+
+const closeBrowser = async (r) => {
+  if (r.pollTimer) clearInterval(r.pollTimer);
+  if (r.settleTimer) clearTimeout(r.settleTimer);
+  r.pollTimer = null;
+  r.settleTimer = null;
+  // Popups go before the view that opened them: Electron closes a child with its opener anyway,
+  // but a window left on screen after the run ended is a window the creator has to close herself.
+  for (const popup of r.popups ?? []) {
+    try {
+      if (!popup.isDestroyed()) popup.destroy();
+    } catch {
+      /* already gone */
+    }
+  }
+  r.popups = [];
+  closeView(r);
   if (r.forwarder) {
     const forwarder = r.forwarder;
     r.forwarder = null;
@@ -403,6 +445,7 @@ const guardContents = (r, contents, tag) => {
 
 const startConnect = async (claim) => {
   await teardown();
+  helpOpen = false;
   const r = { id: ++runSeq, done: false, refusedIds: new Set(), captured: false, popups: [], detach: [] };
   run = r;
   focusWindow();
@@ -514,15 +557,18 @@ const startConnect = async (claim) => {
     if (r !== run || r.done || r.mediaWarned) return;
     r.mediaWarned = true;
     log(`run ${r.id}: macOS is blocking ${kinds.join(' and ')} for this app`);
+    r.notice = {
+      title: `Your Mac is blocking the ${kinds.join(' and ')}`,
+      detail:
+        'Open System Settings › Privacy & Security › Camera, switch on Onlyx Login, then open your link again. macOS only asks once, so it will not prompt you a second time.',
+    };
     setState({
       phase: 'signin',
+      viewState: r.viewState ?? 'ready',
       username: r.account?.username ?? null,
       expiresAt: r.expiresAt,
-      notice: {
-        title: `Your Mac is blocking the ${kinds.join(' and ')}`,
-        detail:
-          'Open System Settings › Privacy & Security › Camera, switch on Onlyx Login, then open your link again. macOS only asks once, so it will not prompt you a second time.',
-      },
+      notice: r.notice,
+      ...(r.viewState === 'error' && r.viewError ? { viewError: r.viewError } : {}),
     });
   };
 
@@ -606,67 +652,307 @@ const startConnect = async (claim) => {
     });
   }
 
-  const view = new WebContentsView({
-    webPreferences: {
-      session: ses,
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      spellcheck: false,
-      backgroundThrottling: false,
-      // No preload: the page is OnlyFans, and it gets nothing of ours.
-    },
-  });
-  r.view = view;
-  const contents = view.webContents;
-  if (r.forwarder) {
-    // ONLY WITH A PROXY. This exists to stop WebRTC opening a UDP path AROUND the forwarder and
-    // showing OnlyFans the machine's real address — a leak that can only happen when there is a
-    // proxy to leak around. With `tunnel: null` there is nothing to bypass, and the policy then
-    // just takes UDP away from a browser that is meant to behave like the creator's everyday one
-    // (the same reasoning as the deliberate absence of `setProxy` above). Not proven to be
-    // involved in the 2026-09-02 identity-check failure — `getUserMedia` is untouched by this, so
-    // it cannot be what breaks a selfie — but a guard whose reason is absent should be too.
-    contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-  }
-  contents.on('login', (event, _details, authInfo, callback) => {
-    // The forwarder's own challenge (tunnel.js). Anything else — a site asking for basic auth —
-    // is left to Chromium, which has no UI for it here and cancels.
-    if (authInfo?.isProxy && r.forwarder && Number(authInfo.port) === r.forwarder.port) {
-      event.preventDefault();
-      callback(r.forwarder.auth.username, r.forwarder.auth.password);
-    }
-  });
+  await mountSignInView(r);
+};
 
-  // Attach the view and warm the renderer with a blank page BEFORE enabling CDP: a WebContentsView's
-  // renderer does not exist until it is in a window and something has loaded, and the Page domain
-  // hangs without one. about:blank makes no request, so it needs no proxy and trips no guard.
-  win.contentView.addChildView(view);
-  await contents.loadURL('about:blank').catch(() => {});
-  if (r !== run) return closeBrowser(r);
-
-  guardContents(r, contents, 'signin');
-  contents.on('render-process-gone', (_event, details) => {
-    fail(r, { title: 'The sign-in window stopped', detail: `Please open the link again (${details?.reason ?? 'crashed'}).` });
-  });
-
+const safeContentsUrl = (contents) => {
   try {
-    r.identity = await attachIdentity(contents, opened.identity, {
-      onMe: (me) => onMe(r, me),
-      log: (line) => log(`run ${r.id}: ${line}`),
-    });
-  } catch (err) {
-    return fail(r, { title: 'Could not prepare the sign-in window', detail: 'Please open the link again.' }, err);
+    if (contents && !contents.isDestroyed() && typeof contents.getURL === 'function') {
+      return contents.getURL() || ONLYFANS_URL;
+    }
+  } catch {
+    /* contents already destroyed */
   }
-  if (r !== run) return closeBrowser(r);
+  return ONLYFANS_URL;
+};
 
-  setState({ phase: 'signin', username: opened.account?.username ?? null, expiresAt: opened.expiresAt });
-  layout();
+const disposeOrphanView = (view) => {
+  if (!view) return;
+  try {
+    win?.contentView.removeChildView(view);
+  } catch {
+    /* already removed or window closing */
+  }
+  try {
+    if (!view.webContents.isDestroyed()) view.webContents.close();
+  } catch {
+    /* already closed */
+  }
+};
+
+/**
+ * Start or restart loading OnlyFans inside an already-mounted sign-in view, keeping the loading
+ * indicator visible until a real https:// document paints and tripping the retry fallback if the
+ * load stalls past the timeout.
+ */
+const loadSignInPage = (r) => {
+  if (stale(r) || !r.view) return;
+  const view = r.view;
+  const contents = view.webContents;
+  if (contents.isDestroyed()) return;
+
+  clearViewTimers(r);
+  const attempt = (r.loadAttempt ?? 0) + 1;
+  r.loadAttempt = attempt;
+  r.sawNavStart = false;
+  r.viewState = 'loading';
+  r.viewError = null;
+  r.lastDiagnostics = null;
+  setState({
+    phase: 'signin',
+    viewState: 'loading',
+    username: r.account?.username ?? null,
+    expiresAt: r.expiresAt,
+    notice: r.notice ?? null,
+  });
+
+  const timeoutMs = testHooks?.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
+  r.loadTimer = setTimeout(() => {
+    if (stale(r) || r.view !== view || r.viewState !== 'loading' || r.loadAttempt !== attempt) return;
+    reportViewError(r, view, { kind: 'timeout', url: ONLYFANS_URL });
+  }, timeoutMs);
+
   // Bare origin: a guest lands on the sign-in form; anyone still signed in from a previous run
   // cannot be, because the partition is new.
-  void contents.loadURL('https://onlyfans.com/').catch((err) => {
+  void contents.loadURL(ONLYFANS_URL).catch((err) => {
     log(`run ${r.id}: initial load: ${String(err?.message ?? err).slice(0, 120)}`);
+    if (stale(r) || r.view !== view || r.viewState !== 'loading' || r.loadAttempt !== attempt) return;
+    const code = typeof err?.errno === 'number' ? err.errno : null;
+    if (code === -3) return; // ERR_ABORTED: superseded or redirected
+    reportViewError(r, view, {
+      kind: 'load_failed',
+      errorCode: code,
+      errorDescription: String(err?.code ?? err?.message ?? 'load failed').slice(0, 160),
+      url: ONLYFANS_URL,
+    });
   });
+};
+
+const reportViewError = (r, view, details) => {
+  if (stale(r) || r.view !== view) return;
+  if (details.kind === 'render_process_gone') r.viewCrashed = true;
+  // Preserve the first failure for this load attempt (e.g. certificate-error before Chromium's
+  // follow-up did-fail-provisional-load / did-fail-load) until a Retry resets viewState to loading.
+  if (r.viewState === 'error') return;
+  clearViewTimers(r);
+  r.viewState = 'error';
+  const msg = messageForWebViewError(details);
+  r.viewError = { title: msg.title, detail: msg.detail, code: msg.code };
+  r.lastDiagnostics = formatSupportDiagnostics({
+    appVersion: app.getVersion(),
+    platform: `${process.platform}-${process.arch}`,
+    electronVersion: process.versions.electron,
+    chromeVersion: process.versions.chrome,
+    ...details,
+    tunnel: Boolean(r.forwarder),
+  });
+  log(`run ${r.id}: webview error (${msg.code}): ${details.errorDescription || details.reason || details.kind}`);
+  record('webview-error', {
+    run: r.id,
+    kind: details.kind,
+    code: msg.code,
+    errorCode: details.errorCode ?? null,
+    reason: details.reason ?? null,
+    url: redactUrl(details.url),
+  });
+  setState({
+    phase: 'signin',
+    viewState: 'error',
+    username: r.account?.username ?? null,
+    expiresAt: r.expiresAt,
+    notice: r.notice ?? null,
+    viewError: r.viewError,
+  });
+};
+
+/**
+ * Create, attach (at non-zero bounds behind the header), warm, guard, and load the sign-in
+ * WebContentsView. Reused on Retry if the renderer process crashed so the creator keeps her active
+ * 45-minute pass without needing a new link.
+ */
+const mountSignInView = async (r) => {
+  if (stale(r) || !win || !r.session || r.mounting) return;
+  r.mounting = true;
+  let view = null;
+  try {
+    closeView(r);
+    r.viewCrashed = false;
+    r.viewState = 'loading';
+    r.viewError = null;
+    r.lastDiagnostics = null;
+    // Leave any error screen immediately so rapid double-clicks on Retry cannot race the awaits below.
+    setState({
+      phase: 'signin',
+      viewState: 'loading',
+      username: r.account?.username ?? null,
+      expiresAt: r.expiresAt,
+      notice: r.notice ?? null,
+    });
+
+    view = new WebContentsView({
+      webPreferences: {
+        session: r.session,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+        backgroundThrottling: false,
+        // No preload: the page is OnlyFans, and it gets nothing of ours.
+      },
+    });
+    // Explicit opaque background avoids macOS Electron transparent-layer compositing bugs where an
+    // unloaded WebContentsView composites as solid black (#0b0b0f window canvas showing through).
+    if (typeof view.setBackgroundColor === 'function') view.setBackgroundColor('#ffffff');
+    r.view = view;
+    const contents = view.webContents;
+    if (r.forwarder) {
+      // ONLY WITH A PROXY. This exists to stop WebRTC opening a UDP path AROUND the forwarder and
+      // showing OnlyFans the machine's real address — a leak that can only happen when there is a
+      // proxy to leak around. With `tunnel: null` there is nothing to bypass, and the policy then
+      // just takes UDP away from a browser that is meant to behave like the creator's everyday one
+      // (the same reasoning as the deliberate absence of `setProxy` above).
+      contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    }
+    contents.on('login', (event, _details, authInfo, callback) => {
+      // The forwarder's own challenge (tunnel.js). Anything else — a site asking for basic auth —
+      // is left to Chromium, which has no UI for it here and cancels.
+      if (authInfo?.isProxy && r.forwarder && Number(authInfo.port) === r.forwarder.port) {
+        event.preventDefault();
+        callback(r.forwarder.auth.username, r.forwarder.auth.password);
+      }
+    });
+
+    // Give the view its real non-zero target bounds BEFORE attaching and warming with about:blank,
+    // and place it at index 0 (behind `header`) so the loading screen stays on top while Chromium
+    // allocates a real compositor surface on macOS.
+    const initialPlan = computeLayout({
+      contentBounds: win.getContentBounds(),
+      phase: 'signin',
+      viewState: 'loading',
+      hasView: true,
+      helpOpen,
+      headerHeight: HEADER_HEIGHT,
+    });
+    if (initialPlan.view) view.setBounds(initialPlan.view);
+    win.contentView.addChildView(view, 0);
+    bringToTop(header);
+
+    await contents.loadURL('about:blank').catch(() => {});
+    if (stale(r)) {
+      await closeBrowser(r);
+      return;
+    }
+    if (r.view !== view) {
+      disposeOrphanView(view);
+      return;
+    }
+
+    guardContents(r, contents, 'signin');
+
+    contents.on('did-start-navigation', (details, positionalUrl, _isInPlace, positionalMainFrame) => {
+      if (stale(r) || r.view !== view || r.viewState !== 'loading') return;
+      const isMain = typeof details?.isMainFrame === 'boolean' ? details.isMainFrame : Boolean(positionalMainFrame);
+      const url = typeof details?.url === 'string' ? details.url : typeof positionalUrl === 'string' ? positionalUrl : '';
+      if (isMain && /^https:\/\//i.test(url)) r.sawNavStart = true;
+    });
+
+    const markReady = (source) => {
+      if (stale(r) || r.view !== view || r.viewState !== 'loading' || !r.sawNavStart) return;
+      const currentUrl = safeContentsUrl(contents);
+      if (!/^https:\/\//i.test(currentUrl)) return;
+      clearViewTimers(r);
+      r.viewState = 'ready';
+      r.viewError = null;
+      r.lastDiagnostics = null;
+      log(`run ${r.id}: sign-in view ready (${source})`);
+      setState({
+        phase: 'signin',
+        viewState: 'ready',
+        username: r.account?.username ?? null,
+        expiresAt: r.expiresAt,
+        notice: r.notice ?? null,
+      });
+      if (!helpOpen) {
+        try {
+          contents.focus();
+        } catch {
+          /* ignore focus failures on headless/minimised windows */
+        }
+      }
+    };
+
+    contents.on('dom-ready', () => markReady('dom-ready'));
+    contents.on('did-finish-load', () => markReady('did-finish-load'));
+    const onFailLoad = (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!shouldTreatLoadFailure({ errorCode, isMainFrame, validatedURL })) return;
+      reportViewError(r, view, { kind: 'load_failed', errorCode, errorDescription, url: validatedURL });
+    };
+    contents.on('did-fail-load', onFailLoad);
+    contents.on('did-fail-provisional-load', onFailLoad);
+    contents.on('certificate-error', (event, url, error, _cert, callback, isMainFrame) => {
+      if (!isMainFrame || testHooks?.certSha256) return;
+      event.preventDefault();
+      callback(false);
+      reportViewError(r, view, { kind: 'certificate_error', errorDescription: error, url });
+    });
+    contents.on('render-process-gone', (_event, details) => {
+      if (stale(r) || r.view !== view) return;
+      reportViewError(r, view, {
+        kind: 'render_process_gone',
+        reason: details?.reason ?? 'crashed',
+        url: safeContentsUrl(contents),
+      });
+    });
+    contents.on('unresponsive', () => {
+      if (stale(r) || r.view !== view || r.unresponsiveTimer) return;
+      r.unresponsiveTimer = setTimeout(() => {
+        r.unresponsiveTimer = null;
+        if (stale(r) || r.view !== view) return;
+        reportViewError(r, view, {
+          kind: 'unresponsive',
+          url: safeContentsUrl(contents),
+        });
+      }, DEFAULT_UNRESPONSIVE_MS);
+    });
+    contents.on('responsive', () => {
+      if (r.unresponsiveTimer) {
+        clearTimeout(r.unresponsiveTimer);
+        r.unresponsiveTimer = null;
+      }
+    });
+
+    try {
+      r.identity = await attachIdentity(contents, r.identitySpec, {
+        onMe: (me) => onMe(r, me),
+        log: (line) => log(`run ${r.id}: ${line}`),
+      });
+    } catch (err) {
+      fail(r, { title: 'Could not prepare the sign-in window', detail: 'Please open the link again.' }, err);
+      return;
+    }
+    if (stale(r)) {
+      await closeBrowser(r);
+      return;
+    }
+    if (r.view !== view) {
+      disposeOrphanView(view);
+      return;
+    }
+
+    loadSignInPage(r);
+  } finally {
+    r.mounting = false;
+  }
+};
+
+const retryWebView = () => {
+  if (!run || run.done || run.mounting || state.phase !== 'signin') return;
+  log(`run ${run.id}: creator requested sign-in page retry`);
+  if (!run.view || run.viewCrashed || run.view.webContents.isDestroyed()) {
+    void mountSignInView(run);
+  } else {
+    loadSignInPage(run);
+  }
 };
 
 /** OnlyFans answered `/users/me`. Named a user = signed in; capture once the last cookies land. */
@@ -746,7 +1032,15 @@ const captureInner = async (r, me) => {
       r.captured = false;
       if (code !== 'session_unusable') r.refusedIds.add(me.id);
       const message = messageForImport(code);
-      setState({ phase: 'signin', username: r.account?.username ?? null, expiresAt: r.expiresAt, notice: message });
+      r.notice = message;
+      setState({
+        phase: 'signin',
+        viewState: r.viewState ?? 'ready',
+        username: r.account?.username ?? null,
+        expiresAt: r.expiresAt,
+        notice: message,
+        ...(r.viewState === 'error' && r.viewError ? { viewError: r.viewError } : {}),
+      });
       log(`run ${r.id}: import refused (${code}) — waiting for another sign-in`);
       return;
     }
@@ -988,9 +1282,16 @@ const createWindow = () => {
   void header.webContents.loadFile(path.join(here, 'ui', 'index.html'));
   header.webContents.on('did-finish-load', () => header.webContents.send('state', state));
   win.on('resize', layout);
+  win.on('show', layout);
+  win.on('restore', layout);
+  win.on('enter-full-screen', layout);
+  win.on('leave-full-screen', layout);
+  win.on('maximize', layout);
+  win.on('unmaximize', layout);
   win.on('closed', () => {
     win = null;
     header = null;
+    helpOpen = false;
     void teardown();
   });
   layout();
@@ -1023,7 +1324,33 @@ const handleClaim = (claim) => {
 ipcMain.on('action', (_event, name) => {
   if (name === 'close') win?.close();
   else if (name === 'help') header?.webContents.send('help');
+  else if (name === 'help-open') {
+    helpOpen = true;
+    layout();
+  } else if (name === 'help-close') {
+    helpOpen = false;
+    layout();
+  } else if (name === 'retry-webview') retryWebView();
   else if (name === 'install-update') installUpdateNow();
+});
+
+ipcMain.handle('copy-diagnostics', () => {
+  const text =
+    run?.lastDiagnostics ??
+    formatSupportDiagnostics({
+      appVersion: app.getVersion(),
+      platform: `${process.platform}-${process.arch}`,
+      electronVersion: process.versions.electron,
+      chromeVersion: process.versions.chrome,
+      kind: state.viewError?.code ?? state.phase,
+      tunnel: Boolean(run?.forwarder),
+    });
+  try {
+    clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 });
 
 const gotLock = app.requestSingleInstanceLock();

@@ -75,7 +75,8 @@ export class WebContentsView {}
 export const session = { fromPartition: () => ({}), defaultSession: {} };
 export const Menu = { buildFromTemplate: (t) => t, setApplicationMenu: () => {} };
 export const shell = { openExternal: async () => {} };
+export const clipboard = { writeText: () => {} };
 export const systemPreferences = {};
 export const webContents = { getAllWebContents: () => [] };
 
-export default { app, ipcMain, BrowserWindow, WebContentsView, session, Menu, shell, systemPreferences, webContents };
+export default { app, ipcMain, BrowserWindow, WebContentsView, session, Menu, shell, clipboard, systemPreferences, webContents };
