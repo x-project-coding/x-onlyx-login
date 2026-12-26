@@ -33,8 +33,46 @@
 
 import { isMeUrl, judgeMe, HARDEN_SCRIPT, READ_XBC_EXPRESSION } from './session-capture.js';
 import { isNative } from './native-identity.js';
+import { PAGE_READ_TIMEOUT_MS, within } from './deadline.js';
 
-export const attachIdentity = async (contents, identity, { onMe, log = () => {} } = {}) => {
+const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en';
+// BCP-47 language tag: primary language (2-3 letters) + optional hyphen-delimited alphanumeric
+// subtags (script, region, variant, extension) of 1-8 chars.
+const LANGUAGE_TAG = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/i;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+/**
+ * Normalize an `acceptLanguage` value for Electron's `session.setUserAgent` and CDP's
+ * `Network.setUserAgentOverride`. Both expect a comma-separated list of BCP-47 language tags
+ * without `;q=...` quality parameters (Chromium synthesizes q-values itself; passing `;q=0.9`
+ * produces malformed `en-US,en;q=0.9;q=0.9` headers and leaks `en;q=0.9` into `navigator.languages`).
+ *
+ * Strips quality parameters, filters out control characters and malformed tags, deduplicates
+ * case-insensitively, and falls back to `en-US,en` when no valid tag remains.
+ */
+export const normalizeAcceptLanguage = (value) => {
+  const raw = typeof value === 'string' ? value : '';
+  const seen = new Set();
+  const list = [];
+  for (const part of raw.split(',')) {
+    if (CONTROL_CHARS.test(part)) continue;
+    const tag = part.split(';')[0].trim();
+    if (!LANGUAGE_TAG.test(tag)) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(tag);
+  }
+  return list.length ? list.join(',') : DEFAULT_ACCEPT_LANGUAGE;
+};
+
+export const sessionAcceptLanguageFor = (identity) => normalizeAcceptLanguage(identity?.acceptLanguage);
+
+export const attachIdentity = async (
+  contents,
+  identity,
+  { onMe, log = () => {}, readTimeoutMs = PAGE_READ_TIMEOUT_MS } = {},
+) => {
   const dbg = contents.debugger;
   if (!dbg.isAttached()) dbg.attach('1.3');
 
@@ -50,7 +88,10 @@ export const attachIdentity = async (contents, identity, { onMe, log = () => {} 
         const { status } = pending.get(params.requestId);
         pending.delete(params.requestId);
         if (status !== 200) return onMe?.(null, { status });
-        const { body } = await dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+        const { body } = await within(
+          dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId }),
+          readTimeoutMs,
+        );
         onMe?.(judgeMe(body), { status });
         return;
       }
@@ -74,7 +115,7 @@ export const attachIdentity = async (contents, identity, { onMe, log = () => {} 
   if (!isNative(identity)) {
     await dbg.sendCommand('Network.setUserAgentOverride', {
       userAgent: identity.userAgent,
-      acceptLanguage: identity.acceptLanguage ?? 'en-US,en;q=0.9',
+      acceptLanguage: sessionAcceptLanguageFor(identity),
       ...(identity.platform ? { platform: identity.platform } : {}),
       ...(identity.userAgentMetadata ? { userAgentMetadata: identity.userAgentMetadata } : {}),
     });
@@ -92,11 +133,14 @@ export const attachIdentity = async (contents, identity, { onMe, log = () => {} 
 
   return {
     /** `{ key, value }` of the device token in the page's local storage, or null. */
-    async readXbc() {
-      const { result } = await dbg.sendCommand('Runtime.evaluate', {
-        expression: READ_XBC_EXPRESSION,
-        returnByValue: true,
-      });
+    async readXbc({ timeoutMs = readTimeoutMs } = {}) {
+      const { result } = await within(
+        dbg.sendCommand('Runtime.evaluate', {
+          expression: READ_XBC_EXPRESSION,
+          returnByValue: true,
+        }),
+        timeoutMs,
+      );
       if (!result || typeof result.value !== 'string') return null;
       try {
         return JSON.parse(result.value);

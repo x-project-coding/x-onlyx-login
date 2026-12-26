@@ -29,10 +29,15 @@ export class OnlyxApi {
   #base;
   #fetch;
   #meta;
+  #timeoutMs;
 
-  constructor(base, { fetch = globalThis.fetch, appVersion = null, platform = null, caps = APP_CAPS } = {}) {
+  constructor(
+    base,
+    { fetch = globalThis.fetch, appVersion = null, platform = null, caps = APP_CAPS, timeoutMs = TIMEOUT_MS } = {},
+  ) {
     this.#base = base.replace(/\/+$/, '');
     this.#fetch = fetch;
+    this.#timeoutMs = timeoutMs;
     // WHAT THIS BUILD CAN DO, sent with the claim. The server decides which identity a sign-in
     // wears, but it can only offer the honest one to a build that can construct it — an older app
     // told to stop overriding its User-Agent would present `Electron/44.1.1` and a brand list with
@@ -50,21 +55,36 @@ export class OnlyxApi {
     if (token) headers.authorization = `Bearer ${token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
     let res;
+    let text;
     try {
       res = await this.#fetch(`${this.#base}${path}`, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
+        redirect: 'manual',
       });
+      // Fail closed on any redirect so a 307/308 can never forward the bearer token or creator
+      // cookie jar to another origin.
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        void res.body?.cancel?.().catch(() => {});
+        throw new ApiError(res.status || 0, 'redirect_not_allowed', { status: res.status });
+      }
+      // Keep the timeout active until the full response body has landed so a stalled body cannot
+      // hang the call indefinitely.
+      text = await res.text();
     } catch (err) {
-      throw new ApiError(0, err?.name === 'AbortError' ? 'timeout' : 'unreachable', String(err?.message ?? err));
+      if (err instanceof ApiError) throw err;
+      const timedOut =
+        controller.signal.aborted ||
+        err?.name === 'AbortError' ||
+        err?.cause?.name === 'AbortError';
+      throw new ApiError(0, timedOut ? 'timeout' : 'unreachable', String(err?.message ?? err));
     } finally {
       clearTimeout(timer);
     }
-    const text = await res.text();
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
