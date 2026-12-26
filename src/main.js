@@ -38,6 +38,7 @@ import { fileURLToPath } from 'node:url';
 
 import { OnlyxApi } from './api.js';
 import { resolveApiBase } from './config.js';
+import { PAGE_READ_TIMEOUT_MS, within } from './deadline.js';
 import { SCHEME, claimFromArgv, parseDeepLink } from './deep-link.js';
 import {
   attachContentsDiagnostics,
@@ -46,7 +47,7 @@ import {
   popupsAllowed,
   redactUrl,
 } from './diagnostics.js';
-import { attachIdentity } from './identity.js';
+import { attachIdentity, sessionAcceptLanguageFor } from './identity.js';
 import { cleanUserAgent, isNative } from './native-identity.js';
 import { messageForFailedConnect, messageForImport, messageForOpen, messageForTunnel } from './messages.js';
 import { buildSessionPayload, hasLoginCookies } from './session-capture.js';
@@ -93,6 +94,8 @@ let win = null;
 let header = null;
 let run = null;
 let runSeq = 0;
+let connectSeq = 0;
+let committedSeq = 0;
 let pendingClaim = null;
 let helpOpen = false;
 let state = { phase: 'idle' };
@@ -429,10 +432,11 @@ const guardContents = (r, contents, tag) => {
   const httpsOnly = (event, positional) => {
     const url = navUrl(event, positional);
     if (!/^https:\/\//i.test(url) && url !== 'about:blank') {
-      log(`run ${r.id}: blocked navigation to ${url.slice(0, 80)}`);
+      const redacted = redactUrl(url);
+      log(`run ${r.id}: blocked navigation to ${redacted}`);
       // Blocking is silent to the page — `preventDefault` raises nothing a site can catch — so
       // without this record a guard of ours and a vendor outage look identical from the outside.
-      record('navigation-blocked', { run: r.id, view: tag, url: redactUrl(url) });
+      record('navigation-blocked', { run: r.id, view: tag, url: redacted });
       event.preventDefault();
     }
   };
@@ -443,21 +447,73 @@ const guardContents = (r, contents, tag) => {
   if (diag) r.detach.push(attachContentsDiagnostics(contents, diag, { tag }));
 };
 
-const startConnect = async (claim) => {
-  await teardown();
-  helpOpen = false;
-  const r = { id: ++runSeq, done: false, refusedIds: new Set(), captured: false, popups: [], detach: [] };
-  run = r;
-  focusWindow();
-  setState({ phase: 'opening' });
+const isValidOpenedPass = (opened) =>
+  Boolean(
+    opened &&
+      typeof opened === 'object' &&
+      typeof opened.sessionToken === 'string' &&
+      opened.sessionToken.length > 0 &&
+      opened.identity &&
+      typeof opened.identity === 'object',
+  );
 
+const startConnect = async (claim) => {
+  if (typeof claim !== 'string' || !claim) return;
+  const openSeq = ++connectSeq;
+  const activeRun = run && !run.done ? run : null;
+
+  let r;
   let opened;
-  try {
-    opened = await api.open(claim);
-  } catch (err) {
-    return fail(r, messageForOpen(err?.code), err);
+  if (activeRun) {
+    // Validate and claim the incoming link FIRST so a junk, expired, or unreachable deep link
+    // never tears down an active sign-in run in progress.
+    try {
+      opened = await api.open(claim);
+    } catch (err) {
+      log(`ignoring failed connect link (${err?.code ?? 'error'}) while run ${activeRun.id} is active`);
+      return;
+    }
+    if (!isValidOpenedPass(opened)) {
+      log(`ignoring invalid connect link response while run ${activeRun.id} is active`);
+      return;
+    }
+    if (!win || openSeq < committedSeq) return;
+    committedSeq = openSeq;
+    const previous = run;
+    helpOpen = false;
+    r = { id: ++runSeq, done: false, refusedIds: new Set(), captured: false, popups: [], detach: [] };
+    run = r;
+    if (previous) {
+      previous.done = true;
+      await closeBrowser(previous);
+    }
+    if (stale(r) || !win) return;
+    focusWindow();
+    setState({ phase: 'opening' });
+  } else {
+    committedSeq = openSeq;
+    const previous = run;
+    helpOpen = false;
+    r = { id: ++runSeq, done: false, refusedIds: new Set(), captured: false, popups: [], detach: [] };
+    run = r;
+    if (previous) {
+      previous.done = true;
+      await closeBrowser(previous);
+    }
+    if (stale(r) || !win) return;
+    focusWindow();
+    setState({ phase: 'opening' });
+
+    try {
+      opened = await api.open(claim);
+    } catch (err) {
+      return fail(r, messageForOpen(err?.code), err);
+    }
+    if (stale(r) || !win) return;
+    if (!isValidOpenedPass(opened)) {
+      return fail(r, messageForOpen('invalid_response'));
+    }
   }
-  if (r !== run) return;
   r.token = opened.sessionToken;
   r.account = opened.account;
   r.expiresAt = opened.expiresAt;
@@ -544,12 +600,11 @@ const startConnect = async (claim) => {
     const clean = cleanUserAgent(ses.getUserAgent());
     // Untouched rather than mangled: an `Electron/` token is a tell, but a User-Agent this code
     // half-rewrote is a tell AND a mystery. No `acceptLanguage` either — the machine's own is the
-    // only well-formed answer, and the seat's `en-US,en;q=0.9` becomes the language TAG
-    // `en;q=0.9` once it goes through these APIs (measured).
+    // only well-formed answer.
     if (clean) ses.setUserAgent(clean);
     log(`run ${r.id}: native identity: ${clean ?? `${ses.getUserAgent()} (uncleanable, left alone)`}`);
   } else {
-    ses.setUserAgent(opened.identity.userAgent, opened.identity.acceptLanguage ?? 'en-US,en;q=0.9');
+    ses.setUserAgent(opened.identity.userAgent, sessionAcceptLanguageFor(opened.identity));
   }
   // Raised to her screen rather than swallowed: the sign-in window stays open, because the rest of
   // the sign-in still works and only the selfie step is blocked.
@@ -1006,7 +1061,15 @@ const captureInner = async (r, me) => {
   for (let attempt = 0; attempt < 4 && !xbc; attempt++) {
     if (attempt) await new Promise((resolve) => setTimeout(resolve, 500));
     if (stale(r) || !r.identity) return;
-    xbc = await r.identity.readXbc().catch(() => null);
+    let timedOut = false;
+    xbc = await within(r.identity.readXbc(), PAGE_READ_TIMEOUT_MS).catch((err) => {
+      if (err?.code === 'deadline') {
+        timedOut = true;
+        log(`run ${r.id}: device token read timed out`);
+      }
+      return null;
+    });
+    if (timedOut) break;
   }
   if (stale(r)) return;
   if (!xbc) {
