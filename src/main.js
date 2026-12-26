@@ -262,6 +262,8 @@ const closeBrowser = async (r) => {
 };
 
 const teardown = async () => {
+  // Advance committedSeq so any in-flight api.open started before teardown cannot resurrect a run.
+  committedSeq = ++connectSeq;
   const previous = run;
   run = null;
   if (previous) {
@@ -447,15 +449,17 @@ const guardContents = (r, contents, tag) => {
   if (diag) r.detach.push(attachContentsDiagnostics(contents, diag, { tag }));
 };
 
-const isValidOpenedPass = (opened) =>
-  Boolean(
-    opened &&
-      typeof opened === 'object' &&
-      typeof opened.sessionToken === 'string' &&
-      opened.sessionToken.length > 0 &&
-      opened.identity &&
-      typeof opened.identity === 'object',
-  );
+const isValidOpenedPass = (opened) => {
+  if (!opened || typeof opened !== 'object') return false;
+  if (typeof opened.sessionToken !== 'string' || !opened.sessionToken.trim()) return false;
+  if (!opened.identity || typeof opened.identity !== 'object') return false;
+  // Seat mode passes `opened.identity.userAgent` to `session.setUserAgent` and CDP override;
+  // require a nonblank string before committing or closing an active sign-in view.
+  if (!isNative(opened.identity)) {
+    if (typeof opened.identity.userAgent !== 'string' || !opened.identity.userAgent.trim()) return false;
+  }
+  return true;
+};
 
 const startConnect = async (claim) => {
   if (typeof claim !== 'string' || !claim) return;
@@ -477,7 +481,7 @@ const startConnect = async (claim) => {
       log(`ignoring invalid connect link response while run ${activeRun.id} is active`);
       return;
     }
-    if (!win || openSeq < committedSeq) return;
+    if (!win || openSeq <= committedSeq) return;
     committedSeq = openSeq;
     const previous = run;
     helpOpen = false;
@@ -566,7 +570,7 @@ const startConnect = async (claim) => {
     } catch (err) {
       return fail(r, messageForTunnel('proxy_error'), err);
     }
-    if (r !== run) return closeBrowser(r);
+    if (stale(r) || !win) return closeBrowser(r);
   } else {
     log(`run ${r.id}: no tunnel offered — signing in over this machine's own network`);
   }
@@ -577,7 +581,7 @@ const startConnect = async (claim) => {
   r.session = ses;
   if (r.forwarder) {
     await ses.setProxy(r.forwarder.proxyConfig);
-    if (r !== run) return closeBrowser(r);
+    if (stale(r) || !win) return closeBrowser(r);
   }
   // With no tunnel, setProxy is deliberately NOT called at all: no forwarder, no loopback
   // listener, no per-run credential — nothing of ours between her browser and OnlyFans. The

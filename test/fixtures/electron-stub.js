@@ -124,6 +124,7 @@ class StubSession extends EventEmitter {
   }
 
   setUserAgent(ua, acceptLanguage) {
+    if (typeof ua !== 'string') throw new TypeError('userAgent must be a string');
     this.userAgent = ua;
     this.userAgentCalls.push({ ua, acceptLanguage });
   }

@@ -41,14 +41,26 @@ const DEFAULT_ACCEPT_LANGUAGE = 'en-US,en';
 const LANGUAGE_TAG = /^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$/i;
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
+/** Validate a candidate BCP-47 tag with `Intl.getCanonicalLocales` and return its canonical form. */
+const canonicalLanguageTag = (tag) => {
+  if (!LANGUAGE_TAG.test(tag)) return null;
+  try {
+    const [canonical] = Intl.getCanonicalLocales(tag);
+    return canonical ?? null;
+  } catch {
+    return null;
+  }
+};
+
 /**
  * Normalize an `acceptLanguage` value for Electron's `session.setUserAgent` and CDP's
  * `Network.setUserAgentOverride`. Both expect a comma-separated list of BCP-47 language tags
  * without `;q=...` quality parameters (Chromium synthesizes q-values itself; passing `;q=0.9`
  * produces malformed `en-US,en;q=0.9;q=0.9` headers and leaks `en;q=0.9` into `navigator.languages`).
  *
- * Strips quality parameters, filters out control characters and malformed tags, deduplicates
- * case-insensitively, and falls back to `en-US,en` when no valid tag remains.
+ * Strips quality parameters, filters out control characters and invalid BCP-47 tags via
+ * `Intl.getCanonicalLocales`, deduplicates case-insensitively, and falls back to `en-US,en` when
+ * no valid tag remains.
  */
 export const normalizeAcceptLanguage = (value) => {
   const raw = typeof value === 'string' ? value : '';
@@ -56,8 +68,8 @@ export const normalizeAcceptLanguage = (value) => {
   const list = [];
   for (const part of raw.split(',')) {
     if (CONTROL_CHARS.test(part)) continue;
-    const tag = part.split(';')[0].trim();
-    if (!LANGUAGE_TAG.test(tag)) continue;
+    const tag = canonicalLanguageTag(part.split(';')[0].trim());
+    if (!tag) continue;
     const key = tag.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);

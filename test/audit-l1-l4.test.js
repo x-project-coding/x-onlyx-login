@@ -767,3 +767,384 @@ test('LOW: main.js redacts query strings, fragments, and /connect/<token> before
     await closeServer(server);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// Round-2 Review Fixes — Empty/blank non-native identity, overlapping claims, Intl BCP-47 check
+// ---------------------------------------------------------------------------------------------
+
+test('R2-1: claim returning token with empty or blank-userAgent non-native identity never closes active view or calls setUserAgent(undefined)', async () => {
+  const { server, calls } = makeMainApiServer({
+    'POST /connect-app/open': (_req, res, body) => {
+      if (body.claim === 'r2_valid_active_001') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            sessionToken: 'tok-r2-active',
+            expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+            account: { id: 'acct_r2_1', username: 'alice' },
+            identity: {
+              profile: 'mac',
+              source: 'seat',
+              userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/151.0.0.0 Safari/537.36',
+              acceptLanguage: 'en-US,en',
+              platform: 'MacIntel',
+            },
+            tunnel: null,
+          }),
+        );
+      }
+      if (body.claim === 'r2_empty_identity_002') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            sessionToken: 'tok-r2-empty-id',
+            expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+            account: { id: 'acct_r2_2', username: 'broken' },
+            identity: {},
+            tunnel: null,
+          }),
+        );
+      }
+      if (body.claim === 'r2_blank_seat_ua_003') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            sessionToken: 'tok-r2-blank-ua',
+            expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+            account: { id: 'acct_r2_3', username: 'blankua' },
+            identity: { source: 'seat', userAgent: '   ' },
+            tunnel: null,
+          }),
+        );
+      }
+      if (body.claim === 'r2_valid_native_004') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            sessionToken: 'tok-r2-native',
+            expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+            account: { id: 'acct_r2_4', username: 'nativeuser' },
+            identity: { source: 'native', userAgent: '' },
+            tunnel: null,
+          }),
+        );
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'invalid_or_spent' }));
+    },
+  });
+  const port = await listen(server);
+  const prevBase = process.env.ONLYX_API_BASE;
+  process.env.ONLYX_API_BASE = `http://127.0.0.1:${port}`;
+  record.reset();
+  record.enableReady();
+
+  try {
+    await import(`${MAIN}?case=r2-empty-identity`);
+    const headerView = await waitFor(() => record.views[0]);
+    const openUrl = record.handlerFor('open-url');
+
+    // 1. Start a valid active sign-in run for @alice.
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_valid_active_001');
+    const activeView = await waitFor(() => record.views[1]);
+    assert.ok(activeView, 'active sign-in view mounted');
+    activeView.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    activeView.webContents.emit('dom-ready');
+    await waitFor(() =>
+      statesOf(headerView).some((s) => s.phase === 'signin' && s.viewState === 'ready' && s.username === 'alice'),
+    );
+    const activeSession = record.sessions[0];
+
+    // 2. Claim returning token + empty `{}` identity must be rejected BEFORE closing active view.
+    const beforeEmpty = calls.length;
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_empty_identity_002');
+    await waitFor(() => calls.length >= beforeEmpty + 1);
+    await sleep(60);
+
+    assert.equal(activeView.webContents.closed, false, 'empty identity closed the active sign-in view');
+    assert.equal(activeSession.clearedStorage, 0, 'empty identity cleared the active session');
+    assert.equal(record.sessions.length, 1, 'empty identity must not allocate a replacement session');
+    assert.equal(statesOf(headerView).at(-1)?.phase, 'signin');
+    assert.equal(statesOf(headerView).at(-1)?.username, 'alice');
+
+    // 3. Claim returning token + blank whitespace seat userAgent must also be rejected safely.
+    const beforeBlank = calls.length;
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_blank_seat_ua_003');
+    await waitFor(() => calls.length >= beforeBlank + 1);
+    await sleep(60);
+
+    assert.equal(activeView.webContents.closed, false, 'blank seat userAgent closed the active sign-in view');
+    assert.equal(activeSession.clearedStorage, 0, 'blank seat userAgent cleared the active session');
+    assert.equal(record.sessions.length, 1, 'blank seat userAgent must not allocate a replacement session');
+
+    // 4. Native identity with empty string userAgent remains valid and cleanly replaces @alice.
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_valid_native_004');
+    const nativeView = await waitFor(() => record.views[2]);
+    assert.ok(nativeView, 'valid native identity should replace the active run');
+    assert.equal(activeView.webContents.closed, true);
+    nativeView.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    nativeView.webContents.emit('dom-ready');
+    const nativeReady = await waitFor(() =>
+      statesOf(headerView).find((s) => s.phase === 'signin' && s.viewState === 'ready' && s.username === 'nativeuser'),
+    );
+    assert.ok(nativeReady, 'native replacement reached signin ready');
+  } finally {
+    record.closeAllWindows();
+    await sleep(30);
+    if (prevBase === undefined) delete process.env.ONLYX_API_BASE;
+    else process.env.ONLYX_API_BASE = prevBase;
+    await closeServer(server);
+  }
+});
+
+test('R2-1b: while idle, a claim returning empty non-native identity fails cleanly without calling setUserAgent(undefined)', async () => {
+  const { server } = makeMainApiServer({
+    'POST /connect-app/open': (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          sessionToken: 'tok-idle-empty-id',
+          expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+          account: { id: 'acct_idle_bad', username: 'broken' },
+          identity: {},
+          tunnel: null,
+        }),
+      );
+    },
+  });
+  const port = await listen(server);
+  const prevBase = process.env.ONLYX_API_BASE;
+  process.env.ONLYX_API_BASE = `http://127.0.0.1:${port}`;
+  record.reset();
+  record.enableReady();
+
+  try {
+    await import(`${MAIN}?case=r2-idle-empty-identity`);
+    const headerView = await waitFor(() => record.views[0]);
+    const openUrl = record.handlerFor('open-url');
+
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_idle_empty_id_001');
+    const errState = await waitFor(() => statesOf(headerView).find((s) => s.phase === 'error'));
+    assert.ok(errState, 'idle empty-identity pass must transition to error state');
+    assert.equal(record.sessions.length, 0, 'must not create a session or call setUserAgent(undefined)');
+  } finally {
+    record.closeAllWindows();
+    await sleep(30);
+    if (prevBase === undefined) delete process.env.ONLYX_API_BASE;
+    else process.env.ONLYX_API_BASE = prevBase;
+    await closeServer(server);
+  }
+});
+
+test('R2-2: overlapping concurrent claims preserve newest valid winner, survive interleaved invalid claims, and do not resurrect after teardown', async () => {
+  const deferred = new Map();
+  const makePass = (username, token) => ({
+    sessionToken: token,
+    expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+    account: { id: `acct_${username}`, username },
+    identity: {
+      profile: 'mac',
+      source: 'seat',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/151.0.0.0 Safari/537.36',
+      acceptLanguage: 'en-US,en',
+      platform: 'MacIntel',
+    },
+    tunnel: null,
+  });
+
+  const { server, calls } = makeMainApiServer({
+    'POST /connect-app/open': async (_req, res, body) => {
+      if (body.claim === 'overlap_alice_001') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(makePass('alice', 'tok-alice')));
+      }
+      if (body.claim === 'overlap_charlie_fast_003') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(makePass('charlie', 'tok-charlie')));
+      }
+      if (body.claim === 'overlap_bad_empty_005') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ sessionToken: 'tok-bad', identity: {} }));
+      }
+      if (
+        body.claim === 'overlap_bob_slow_002' ||
+        body.claim === 'overlap_diana_slow_004' ||
+        body.claim === 'overlap_after_quit_006'
+      ) {
+        const answer = await new Promise((resolve) => {
+          deferred.set(body.claim, resolve);
+        });
+        res.writeHead(answer.status, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify(answer.body));
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'invalid_or_spent' }));
+    },
+  });
+  const port = await listen(server);
+  const prevBase = process.env.ONLYX_API_BASE;
+  process.env.ONLYX_API_BASE = `http://127.0.0.1:${port}`;
+  record.reset();
+  record.enableReady();
+
+  try {
+    await import(`${MAIN}?case=r2-overlapping-claims`);
+    const headerView = await waitFor(() => record.views[0]);
+    const openUrl = record.handlerFor('open-url');
+    const beforeQuit = record.handlerFor('before-quit');
+    assert.equal(typeof beforeQuit, 'function');
+
+    // 1. Start active run @alice.
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_alice_001');
+    const aliceView = await waitFor(() => record.views[1]);
+    aliceView.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    aliceView.webContents.emit('dom-ready');
+    await waitFor(() =>
+      statesOf(headerView).some((s) => s.phase === 'signin' && s.viewState === 'ready' && s.username === 'alice'),
+    );
+
+    // 2. Slow valid Claim B (@bob) starts, then fast valid Claim C (@charlie) arrives and wins.
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_bob_slow_002');
+    await waitFor(() => deferred.has('overlap_bob_slow_002'));
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_charlie_fast_003');
+    const charlieView = await waitFor(() => record.views[2]);
+    assert.ok(charlieView, '@charlie mounted');
+    assert.equal(aliceView.webContents.closed, true, '@alice closed when @charlie committed');
+    charlieView.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    charlieView.webContents.emit('dom-ready');
+    await waitFor(() =>
+      statesOf(headerView).some((s) => s.phase === 'signin' && s.viewState === 'ready' && s.username === 'charlie'),
+    );
+
+    // Now release the older slower Claim B (@bob): it must be ignored as stale!
+    const viewsBeforeStaleBob = record.views.length;
+    deferred.get('overlap_bob_slow_002')({ status: 200, body: makePass('bob', 'tok-bob') });
+    await sleep(70);
+    assert.equal(charlieView.webContents.closed, false, 'stale slower claim must not close newer @charlie view');
+    assert.equal(record.views.length, viewsBeforeStaleBob, 'stale slower claim must not mount a new view');
+    assert.equal(statesOf(headerView).at(-1)?.username, 'charlie');
+
+    // 3. Slow valid Claim D (@diana) starts, then fast invalid Claim E (empty identity) arrives and fails.
+    // Claim E must neither close @charlie nor cancel in-flight Claim D!
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_diana_slow_004');
+    await waitFor(() => deferred.has('overlap_diana_slow_004'));
+    const callsBeforeBad = calls.length;
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_bad_empty_005');
+    await waitFor(() => calls.length >= callsBeforeBad + 1);
+    await sleep(50);
+    assert.equal(charlieView.webContents.closed, false, 'interleaved invalid claim must not close @charlie');
+
+    // Release Claim D (@diana): it must still commit and cleanly replace @charlie.
+    deferred.get('overlap_diana_slow_004')({ status: 200, body: makePass('diana', 'tok-diana') });
+    const dianaView = await waitFor(() => record.views[3]);
+    assert.ok(dianaView, 'valid in-flight claim @diana should still commit after interleaved invalid claim');
+    assert.equal(charlieView.webContents.closed, true, '@charlie closed when @diana committed');
+    dianaView.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    dianaView.webContents.emit('dom-ready');
+    await waitFor(() =>
+      statesOf(headerView).some((s) => s.phase === 'signin' && s.viewState === 'ready' && s.username === 'diana'),
+    );
+
+    // 4. An in-flight claim resolving AFTER before-quit/teardown must NOT resurrect a session or view.
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=overlap_after_quit_006');
+    await waitFor(() => deferred.has('overlap_after_quit_006'));
+    const sessionsBeforeQuit = record.sessions.length;
+    const viewsBeforeQuit = record.views.length;
+    beforeQuit();
+    await sleep(30);
+    assert.equal(dianaView.webContents.closed, true, 'before-quit teardown closed @diana');
+
+    deferred.get('overlap_after_quit_006')({ status: 200, body: makePass('ghost', 'tok-ghost') });
+    await sleep(70);
+    assert.equal(
+      record.sessions.length,
+      sessionsBeforeQuit,
+      'in-flight claim resolving after teardown resurrected a session',
+    );
+    assert.equal(
+      record.views.length,
+      viewsBeforeQuit,
+      'in-flight claim resolving after teardown resurrected a sign-in view',
+    );
+  } finally {
+    for (const resolve of deferred.values()) {
+      resolve({ status: 404, body: { error: 'cancelled' } });
+    }
+    record.closeAllWindows();
+    await sleep(30);
+    if (prevBase === undefined) delete process.env.ONLYX_API_BASE;
+    else process.env.ONLYX_API_BASE = prevBase;
+    await closeServer(server);
+  }
+});
+
+test('R2-3: malformed BCP-47 singleton/duplicate subtags like "en-a" are rejected via Intl.getCanonicalLocales in identity.js and main.js', async () => {
+  const cases = [
+    { input: 'en-US,en-a,fr-FR', expected: 'en-US,fr-FR' },
+    { input: 'en-US, en-x, en-u, en-a-b, en-US-US, en-Latn-Latn, de-DE;q=0.8', expected: 'en-US,de-DE' },
+    { input: 'en-a, en-x, en-US-US', expected: 'en-US,en' },
+    { input: 'en-us, EN-US;q=0.9, zh-hans-cn;q=0.8', expected: 'en-US,zh-Hans-CN' },
+  ];
+
+  for (const { input, expected } of cases) {
+    const contents = makeFakeContents();
+    const handle = await attachIdentity(contents, {
+      source: 'seat',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/151.0.0.0 Safari/537.36',
+      acceptLanguage: input,
+    });
+    const override = contents.debugger.commands.find((c) => c.method === 'Network.setUserAgentOverride');
+    assert.equal(
+      override?.params.acceptLanguage,
+      expected,
+      `attachIdentity for ${JSON.stringify(input)}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(override?.params.acceptLanguage)}`,
+    );
+    handle.detach();
+  }
+
+  // Also verify end-to-end through main.js session.setUserAgent for "en-US,en-a,fr-FR".
+  const { server } = makeMainApiServer({
+    'POST /connect-app/open': (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          sessionToken: 'tok-r2-bcp47',
+          expiresAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+          account: { id: 'acct_r2_bcp47', username: 'frank' },
+          identity: {
+            profile: 'mac',
+            source: 'seat',
+            userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/151.0.0.0 Safari/537.36',
+            acceptLanguage: 'en-US,en-a,fr-FR',
+            platform: 'MacIntel',
+          },
+          tunnel: null,
+        }),
+      );
+    },
+  });
+  const port = await listen(server);
+  const prevBase = process.env.ONLYX_API_BASE;
+  process.env.ONLYX_API_BASE = `http://127.0.0.1:${port}`;
+  record.reset();
+  record.enableReady();
+
+  try {
+    await import(`${MAIN}?case=r2-bcp47-main`);
+    await waitFor(() => record.views[0]);
+    const openUrl = record.handlerFor('open-url');
+    openUrl({ preventDefault() {} }, 'onlyx-connect://open?c=r2_bcp47_claim_001');
+    const ses = await waitFor(() => record.sessions[0]);
+    assert.ok(ses && ses.userAgentCalls.length === 1);
+    assert.equal(ses.userAgentCalls[0].acceptLanguage, 'en-US,fr-FR');
+    const view = await waitFor(() => record.views[1]);
+    view.webContents.emit('did-start-navigation', { isMainFrame: true, url: 'https://onlyfans.com/' });
+    view.webContents.emit('dom-ready');
+  } finally {
+    record.closeAllWindows();
+    await sleep(30);
+    if (prevBase === undefined) delete process.env.ONLYX_API_BASE;
+    else process.env.ONLYX_API_BASE = prevBase;
+    await closeServer(server);
+  }
+});
