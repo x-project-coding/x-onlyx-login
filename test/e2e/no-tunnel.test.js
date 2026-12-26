@@ -160,11 +160,12 @@ test('offered no tunnel, the app signs in DIRECTLY — no forwarder bound — an
   assert.ok(probe.webgl && !probe.webgl.error, `no WebGL context to judge: ${JSON.stringify(probe.webgl)}`);
   assert.equal(probe.webgl?.vendorUnasked, 'Google Inc. (Apple)');
   assert.ok(!/\[native code\]/.test(String(probe.webgl?.getParameterSource)), 'getParameter was not patched');
-  // And the served Accept-Language really does become a language tag no browser has.
-  assert.ok(
-    (probe.languages ?? []).some((l) => /;q=/.test(l)),
-    `expected the seat's language string to leak into navigator.languages: ${JSON.stringify(probe.languages)}`,
-  );
+  // Seat mode normalizes the served Accept-Language into clean BCP-47 tags so `;q=` never leaks
+  // into navigator.languages or produces doubled q-values on the wire.
+  for (const lang of probe.languages ?? []) assert.ok(!/;q=/.test(lang), `navigator.languages carries ${lang}`);
+  assert.ok((probe.languages ?? []).includes('en-US'), `expected seat language en-US: ${JSON.stringify(probe.languages)}`);
+  const seatAcceptLanguage = of.state.requests.map((r) => r.headers['accept-language']).filter(Boolean).at(-1);
+  assert.ok(!/;q=[\d.]+;q=/.test(String(seatAcceptLanguage)), `a doubled q-value went out: ${seatAcceptLanguage}`);
   const seatUa = of.state.requests.filter((r) => r.headers['user-agent']).at(-1).headers['user-agent'];
   assert.equal(seatUa, MAC_UA, 'seat mode must send the seat User-Agent, byte for byte');
 });

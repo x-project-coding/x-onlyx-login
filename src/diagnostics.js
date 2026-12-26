@@ -46,10 +46,18 @@ export const redactText = (text, { max = MAX_TEXT } = {}) => {
   return masked.length > max ? `${masked.slice(0, max)}…(+${masked.length - max})` : masked;
 };
 
+/** A connect link carries its secret as a path segment, in any alphabet: always redact it. */
+const redactPath = (pathname, max = MAX_URL) =>
+  redactText(
+    pathname.replace(/(\/connect\/+)([^/]+)/gi, (_, before, token) => `${before}<redacted:${token.length}>`),
+    { max },
+  );
+
 /**
  * A URL with its secrets taken out: origin and path in full (that is the whole diagnostic value),
- * query parameter NAMES only, fragment reduced to the fact that there was one. A verification
- * handoff carries its session in exactly those two places, so neither may be written down.
+ * `/connect/<token>` and token-shaped path segments masked, query parameter NAMES only, fragment
+ * reduced to the fact that there was one. A verification handoff or connect deep link carries its
+ * secret in those places, so none may be written down.
  */
 export const redactUrl = (url) => {
   if (typeof url !== 'string' || !url) return '<none>';
@@ -58,18 +66,21 @@ export const redactUrl = (url) => {
     parsed = new URL(url);
   } catch {
     // Not absolute (a relative target, or something Chromium has not resolved yet).
-    return redactText(url.split(/[?#]/)[0], { max: MAX_URL });
+    return redactPath(url.split(/[?#]/)[0], MAX_URL);
   }
-  if (!/^https?:$/.test(parsed.protocol)) {
-    // about:, blob:, data:, javascript:, a custom scheme — the SCHEME is the diagnostic; the body
-    // of a data: or javascript: URL is content and never wanted.
-    const opaque = ['data:', 'javascript:', 'blob:'].includes(parsed.protocol);
-    return opaque ? `${parsed.protocol}<${url.length} chars>` : redactText(url.split('#')[0], { max: MAX_URL });
+  if (['data:', 'javascript:', 'blob:'].includes(parsed.protocol)) {
+    // Opaque scheme: the scheme and size are the diagnostic; the body is content and never wanted.
+    return `${parsed.protocol}<${url.length} chars>`;
   }
-  const names = [...parsed.searchParams.keys()];
+  const pathname = redactPath(parsed.pathname);
+  const names = [...parsed.searchParams.keys()].map((k) => redactText(k, { max: 60 }));
   const query = names.length ? ` ?${names.join(',')}` : '';
   const frag = parsed.hash ? ` #<${parsed.hash.length - 1} chars>` : '';
-  const out = `${parsed.origin}${redactText(parsed.pathname, { max: MAX_URL })}${query}${frag}`;
+  const location =
+    parsed.origin === 'null'
+      ? `${parsed.protocol}${parsed.host ? `//${parsed.host}` : ''}${pathname}`
+      : `${parsed.origin}${pathname}`;
+  const out = `${location}${query}${frag}`;
   return out.length > MAX_URL ? `${out.slice(0, MAX_URL)}…` : out;
 };
 
